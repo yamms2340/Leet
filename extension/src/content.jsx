@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './index.css';
 
@@ -15,87 +15,92 @@ function TimerWidget() {
   const [timeText, setTimeText] = useState('--:--');
   const [roomState, setRoomState] = useState(null);
   const [role, setRole] = useState(null);
-  
+
   useEffect(() => {
     let interval;
-    
-    const applyRoomData = (data) => {
-        if (!data.leetSyncRoom) {
-            setStatus('IDLE');
-            setRoomState(null);
-            return;
-        }
-        setRole(data.leetSyncRole);
-        setRoomState(data.roomState || null);
 
-        if ((data.status === 'racing' || data.status === 'finished') && data.matchStartTime) {
-            setStatus(data.status === 'racing' ? 'RACING' : 'FINISHED');
-            if (interval) clearInterval(interval);
-            interval = setInterval(() => {
-                setTimeText(formatTime(Date.now() - data.matchStartTime));
-            }, 500); 
-        } else {
-            setStatus('WAITING');
-            setTimeText('00:00');
-            if (interval) clearInterval(interval);
-        }
+    const applySession = (session) => {
+      if (!session?.roomCode) {
+        setStatus('IDLE');
+        setRole(null);
+        setRoomState(null);
+        return;
+      }
+
+      setRole(session.role);
+      setRoomState(session.roomState || null);
+
+      if ((session.status === 'racing' || session.status === 'finished') && session.matchStartTime) {
+        setStatus(session.status === 'racing' ? 'RACING' : 'FINISHED');
+        if (interval) clearInterval(interval);
+        interval = setInterval(() => {
+          setTimeText(formatTime(Date.now() - session.matchStartTime));
+        }, 500);
+      } else {
+        setStatus('WAITING');
+        setTimeText('00:00');
+        if (interval) clearInterval(interval);
+      }
     };
 
-    const storageListener = (changes, namespace) => {
-        if (namespace === 'local') {
-            chrome.storage.local.get(['leetSyncRoom', 'leetSyncRole', 'status', 'matchStartTime', 'roomState'], applyRoomData);
-        }
+    const refreshSession = () => {
+      chrome.runtime.sendMessage({ type: 'GET_TAB_SESSION' }, (response) => {
+        applySession(response?.session || null);
+      });
     };
 
-    if (window.chrome && chrome.storage) {
-        chrome.storage.local.get(['leetSyncRoom', 'leetSyncRole', 'status', 'matchStartTime', 'roomState'], applyRoomData);
-        chrome.storage.onChanged.addListener(storageListener);
-    }
+    const storageListener = (_changes, namespace) => {
+      if (namespace === 'local') {
+        refreshSession();
+      }
+    };
 
     const extensionListener = (message) => {
-        if (message.type === 'MATCH_ENDED') {
-            setStatus('FINISHED');
-        }
+      if (message.type === 'MATCH_ENDED' || message.type === 'RACE_STARTED') {
+        refreshSession();
+      }
     };
-    if (window.chrome && chrome.runtime) {
-         chrome.runtime.onMessage.addListener(extensionListener);
-    }
 
     const handleMessage = (event) => {
-      if (event.source !== window || !event.data || !event.data.type) return;
+      if (event.source !== window || !event.data?.type) return;
       if (event.data.type === 'LEETSYNC_SUBMIT_STATUS') {
-         if (window.chrome && chrome.runtime) {
-            chrome.runtime.sendMessage({ type: 'SUBMIT_STATUS', status: event.data.payload }).catch(()=>{});
-         }
+        chrome.runtime.sendMessage({ type: 'SUBMIT_STATUS', status: event.data.payload }).catch(() => {});
       }
     };
     window.addEventListener('message', handleMessage);
 
     let typingTimeout;
-    const handleTyping = (e) => {
-        if (window.chrome && chrome.runtime && e.target.closest('.monaco-editor, textarea, input')) {
-            if (!typingTimeout) {
-                chrome.runtime.sendMessage({ type: 'SUBMIT_STATUS', status: 'Typing...' }).catch(()=>{});
-            } else {
-                clearTimeout(typingTimeout);
-            }
-            typingTimeout = setTimeout(() => { typingTimeout = null; }, 3000);
-        }
+    const handleTyping = (event) => {
+      if (!event.target.closest('.monaco-editor, textarea, input')) return;
+      if (!typingTimeout) {
+        chrome.runtime.sendMessage({ type: 'SUBMIT_STATUS', status: 'Typing...' }).catch(() => {});
+      } else {
+        clearTimeout(typingTimeout);
+      }
+      typingTimeout = setTimeout(() => {
+        typingTimeout = null;
+      }, 3000);
     };
     document.addEventListener('keydown', handleTyping);
+
+    refreshSession();
+    chrome.storage.onChanged.addListener(storageListener);
+    chrome.runtime.onMessage.addListener(extensionListener);
 
     return () => {
       window.removeEventListener('message', handleMessage);
       document.removeEventListener('keydown', handleTyping);
-      if (window.chrome && chrome.storage) {
-         chrome.storage.onChanged.removeListener(storageListener);
-         chrome.runtime.onMessage.removeListener(extensionListener);
-      }
+      chrome.storage.onChanged.removeListener(storageListener);
+      chrome.runtime.onMessage.removeListener(extensionListener);
       if (interval) clearInterval(interval);
-    }
+    };
   }, []);
 
   if (status === 'IDLE' || !roomState) return null;
+
+  const participants = roomState.participants || [];
+  const host = participants.find((participant) => participant.role === 'host');
+  const guest = participants.find((participant) => participant.role === 'guest');
 
   // Render Scoreboard
   return (
@@ -103,7 +108,7 @@ function TimerWidget() {
       {/* Header */}
       <div className="px-3 py-2 bg-slate-800/80 border-b border-slate-700 flex justify-between items-center">
          <div className="flex items-center gap-1.5">
-           <span className="text-yellow-500 text-sm">🏎️</span>
+           <span className="text-yellow-500 text-sm">Race</span>
            <span className="text-xs font-bold text-slate-200">LIVE RACE</span>
          </div>
          <span className="text-[10px] font-mono font-bold text-yellow-500 bg-yellow-500/10 px-1.5 py-0.5 rounded">{roomState.roomCode || 'ROOM'}</span>
@@ -115,11 +120,11 @@ function TimerWidget() {
          <div className="flex justify-between items-center">
             <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Host</span>
             <span className="text-sm font-mono tracking-wider text-slate-100">
-               {roomState.hostFinalTime ? formatTime(roomState.hostFinalTime) : timeText}
+               {host?.finalTime ? formatTime(host.finalTime) : timeText}
             </span>
          </div>
-         <div className={`text-[10px] font-bold uppercase truncate ${roomState.hostStatus?.includes('Accepted') ? 'text-emerald-400' : (roomState.hostStatus === 'Typing...' ? 'text-slate-400 normal-case' : 'text-red-400')}`}>
-            {roomState.hostStatus === 'Typing...' ? '⌨️ typing...' : roomState.hostStatus || 'Waiting...'}
+         <div className={`text-[10px] font-bold uppercase truncate ${host?.status?.includes('Accepted') ? 'text-emerald-400' : (host?.status === 'Typing...' ? 'text-slate-400 normal-case' : 'text-red-400')}`}>
+            {host?.status === 'Typing...' ? 'typing...' : host?.status || 'Waiting...'}
          </div>
       </div>
 
@@ -132,11 +137,11 @@ function TimerWidget() {
          <div className="flex justify-between items-center">
             <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Guest</span>
             <span className="text-sm font-mono tracking-wider text-slate-100">
-               {roomState.guestFinalTime ? formatTime(roomState.guestFinalTime) : timeText}
+               {guest?.finalTime ? formatTime(guest.finalTime) : timeText}
             </span>
          </div>
-         <div className={`text-[10px] font-bold uppercase truncate ${roomState.guestStatus?.includes('Accepted') ? 'text-emerald-400' : (roomState.guestStatus === 'Typing...' ? 'text-slate-400 normal-case' : 'text-red-400')}`}>
-            {roomState.guestStatus === 'Typing...' ? '⌨️ typing...' : roomState.guestStatus || 'Waiting...'}
+         <div className={`text-[10px] font-bold uppercase truncate ${guest?.status?.includes('Accepted') ? 'text-emerald-400' : (guest?.status === 'Typing...' ? 'text-slate-400 normal-case' : 'text-red-400')}`}>
+            {guest?.status === 'Typing...' ? 'typing...' : guest?.status || 'Waiting...'}
          </div>
       </div>
 

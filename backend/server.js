@@ -2,6 +2,7 @@ const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const cors = require('cors');
+const { getRandomProblems } = require('./problemBank');
 
 const app = express();
 app.use(cors());
@@ -26,36 +27,206 @@ const io = new Server(server, {
 //   }
 // }
 const rooms = {};
+const LEETCODE_GRAPHQL_URL = 'https://leetcode.com/graphql';
 
 // Helper to generate simple 5-char alphanumeric codes
 function generateRoomCode() {
   return Math.random().toString(36).substring(2, 7).toUpperCase();
 }
 
+function normalizeCustomQuestion(input) {
+  if (!input || typeof input !== 'string') return null;
+
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+
+  const match = trimmed.match(/leetcode\.com\/problems\/([^/?#]+)/i);
+  const slug = (match?.[1] || trimmed)
+    .trim()
+    .toLowerCase()
+    .replace(/^\/+|\/+$/g, '');
+
+  if (!slug) return null;
+
+  return {
+    id: 'Q1',
+    title: slug
+      .split('-')
+      .filter(Boolean)
+      .map(word => word.charAt(0).toUpperCase() + word.slice(1))
+      .join(' '),
+    slug,
+    difficulty: 'Custom'
+  };
+}
+
+function normalizeTopicTag(input) {
+  if (!input || typeof input !== 'string') return '';
+
+  return input
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+function shuffle(list) {
+  const copy = [...list];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+async function fetchLeetCodeProblems({ difficulty, count, topicTag }) {
+  const normalizedDifficulty = difficulty ? difficulty.toUpperCase() : null;
+
+  const query = `
+    query problemsetQuestionList($categorySlug: String, $limit: Int, $skip: Int, $filters: QuestionFilterInput) {
+      problemsetQuestionListV2(
+        categorySlug: $categorySlug
+        limit: $limit
+        skip: $skip
+        filters: $filters
+      ) {
+        totalLength
+        questions {
+          questionFrontendId
+          title
+          titleSlug
+          difficulty
+          paidOnly
+          topicTags {
+            name
+            slug
+          }
+        }
+      }
+    }
+  `;
+
+  const filters = {
+    filterCombineType: 'ALL',
+    difficultyFilter: {
+      difficulties: normalizedDifficulty ? [normalizedDifficulty] : [],
+      operator: 'IS'
+    }
+  };
+
+  if (topicTag) {
+    filters.topicFilter = {
+      topicSlugs: [topicTag],
+      operator: 'IS'
+    };
+  }
+
+  const variables = {
+    categorySlug: '',
+    skip: 0,
+    limit: 100,
+    filters
+  };
+
+  const response = await fetch(LEETCODE_GRAPHQL_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Referer: 'https://leetcode.com/problemset/'
+    },
+    body: JSON.stringify({ query, variables })
+  });
+
+  if (!response.ok) {
+    throw new Error(`LeetCode request failed with status ${response.status}`);
+  }
+
+  const payload = await response.json();
+  const questions = payload?.data?.problemsetQuestionListV2?.questions;
+
+  if (!Array.isArray(questions)) {
+    throw new Error('Unexpected response from LeetCode');
+  }
+
+  const publicQuestions = questions
+    .filter((question) => !question.paidOnly && question.titleSlug)
+    .map((question, index) => ({
+      id: `Q${index + 1}`,
+      title: question.title,
+      slug: question.titleSlug,
+      difficulty: question.difficulty,
+      frontendQuestionId: question.frontendQuestionId,
+      topicTags: question.topicTags || []
+    }));
+
+  if (publicQuestions.length === 0) {
+    const tagText = topicTag ? ` and tag "${topicTag}"` : '';
+    const difficultyText = normalizedDifficulty || 'any difficulty';
+    throw new Error(`No public LeetCode problems found for ${difficultyText}${tagText}`);
+  }
+
+  return shuffle(publicQuestions).slice(0, count).map((question, index) => ({
+    ...question,
+    id: `Q${index + 1}`
+  }));
+}
+
 io.on('connection', (socket) => {
   console.log(`[+] User connected: ${socket.id}`);
 
   // 1. User A creates a room
-  socket.on('createRoom', ({ problemId }) => {
-    const roomCode = generateRoomCode();
-    
-    rooms[roomCode] = {
-      hostId: socket.id,
-      guestId: null,
-      problemId: problemId,
-      matchStartTime: null, // Clock hasn't started yet!
-      status: 'waiting',
-      hostStatus: 'Waiting in lobby...',
-      guestStatus: 'Not joined',
-      hostFinalTime: null,
-      guestFinalTime: null
-    };
+  socket.on('createRoom', async ({ settings, requestId }) => {
+    try {
+      const roomCode = generateRoomCode();
+      const customQuestion = normalizeCustomQuestion(
+        settings?.customQuestion || settings?.cutsomQuestion || settings?.qn
+      );
+      const numQ = settings?.numQuestions || 1;
+      const diff = settings?.difficulty || 'Medium';
+      const source = settings?.source || 'LeetCode';
+      const topicTag = normalizeTopicTag(settings?.topicTag);
 
-    socket.join(roomCode);
-    console.log(`[ROOM] Created ${roomCode} by ${socket.id} (Host) for problem ${problemId}`);
-    
-    // Ack back to the creator
-    socket.emit('roomCreated', { roomCode });
+      let questions;
+      if (customQuestion) {
+        questions = [customQuestion];
+      } else if (source === 'LeetCode') {
+        questions = await fetchLeetCodeProblems({
+          difficulty: diff,
+          count: numQ,
+          topicTag
+        });
+      } else {
+        questions = getRandomProblems(diff, numQ);
+      }
+      
+      rooms[roomCode] = {
+        roomCode,
+        settings: {
+          difficulty: 'Medium',
+          numQuestions: 1,
+          timeLimit: 30,
+          source: 'LeetCode',
+          topicTag: '',
+          ...(settings || {}),
+          customQuestion: customQuestion?.slug || '',
+          topicTag
+        },
+        questions: questions,
+        targetQuestion: customQuestion,
+        participants: [{ id: socket.id, role: 'host', status: 'Waiting in lobby...', finalTime: null }],
+        matchStartTime: null, // Clock hasn't started yet!
+        status: 'waiting',
+      };
+
+      socket.join(roomCode);
+      console.log(`[ROOM] Created ${roomCode} by ${socket.id} (Host) with settings:`, settings);
+      
+      // Ack back to the creator
+      socket.emit('roomCreated', { roomCode, requestId });
+    } catch (error) {
+      console.error('[ROOM] Failed to create room:', error);
+      socket.emit('error', error.message || 'Failed to create room');
+    }
   });
 
   // Rejoin room logic for disconnected service workers
@@ -68,6 +239,8 @@ io.on('connection', (socket) => {
         if (rooms[roomCode].status === 'racing') {
             socket.emit('raceStarted', {
                 roomCode: roomCode,
+                questions: rooms[roomCode].questions,
+                targetQuestion: rooms[roomCode].targetQuestion,
                 matchStartTime: rooms[roomCode].matchStartTime
             });
         }
@@ -88,18 +261,20 @@ io.on('connection', (socket) => {
     }
 
     socket.join(roomCode);
-    room.guestId = socket.id;
+    room.participants.push({ id: socket.id, role: 'guest', status: 'Solving...', finalTime: null });
     room.status = 'racing';
     room.matchStartTime = Date.now(); // The master clock begins!
-    room.hostStatus = 'Solving...';
-    room.guestStatus = 'Solving...';
+    
+    const host = room.participants.find(p => p.role === 'host');
+    if (host) host.status = 'Solving...';
 
     console.log(`[ROOM] ${socket.id} (Guest) joined ${roomCode}. RACE STARTED!`);
 
     // Broadcast to EVERYONE in the room (Host and Guest)
     io.to(roomCode).emit('raceStarted', {
       roomCode: roomCode,
-      problemId: room.problemId,
+      questions: room.questions,
+      targetQuestion: room.targetQuestion,
       matchStartTime: room.matchStartTime
     });
     
@@ -111,8 +286,10 @@ io.on('connection', (socket) => {
      const room = rooms[roomCode];
      if (!room) return;
      
-     if (role === 'host') room.hostStatus = status;
-     else if (role === 'guest') room.guestStatus = status;
+     const participant = room.participants.find(p => p.role === role);
+     if (participant) {
+         participant.status = status;
+     }
 
      console.log(`[ROOM] ${roomCode}: ${role} got ${status}`);
      
@@ -121,6 +298,7 @@ io.on('connection', (socket) => {
      
      // Also strictly emit opponentStatus for legacy listeners
      socket.to(roomCode).emit('opponentStatus', {
+        roomCode,
         role,
         status: status
      });
@@ -131,18 +309,21 @@ io.on('connection', (socket) => {
     const room = rooms[roomCode];
     if (!room) return;
     
-    if (role === 'host') room.hostFinalTime = finalTime;
-    else if (role === 'guest') room.guestFinalTime = finalTime;
+    const participant = room.participants.find(p => p.role === role);
+    if (participant) {
+        participant.finalTime = finalTime;
+    }
     
     io.to(roomCode).emit('roomStateUpdate', room);
     
-    if (room.status === 'racing' && (room.hostFinalTime || room.guestFinalTime)) {
+    if (room.status === 'racing' && room.participants.some(p => p.finalTime !== null)) {
         // Technically wait for both to finish is better, but right now we treat first as winner.
         // We leave room.status as racing so the other can finish!
         const winner = role === 'host' ? 'Host' : 'Guest';
         console.log(`[ROOM] ${roomCode}: ${winner} won in ${finalTime}ms!`);
         
         io.to(roomCode).emit('matchEnded', {
+            roomCode,
             winnerRole: role,
             finalTime: finalTime,
             message: `${winner} solved it first!`
