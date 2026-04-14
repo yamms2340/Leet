@@ -141,7 +141,7 @@ socket.on('raceStarted', async (data) => {
         status: 'racing',
         error: ''
       });
-      if (redirectQuestion) {
+      if (redirectQuestion && !data.isRejoin) {
         await redirectToQuestion(tabId, redirectQuestion);
       }
     })
@@ -243,11 +243,52 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
 
+  if (request.type === 'SEND_CHAT_MESSAGE') {
+    const session = tabId ? getSession(tabId) : null;
+    if (!session?.roomCode || !session?.role) {
+      sendResponse?.({ success: false, error: 'Join a room before chatting.' });
+      return true;
+    }
+
+    socket.emit('sendChatMessage', {
+      roomCode: session.roomCode,
+      role: session.role,
+      text: request.text
+    });
+
+    sendResponse?.({ success: true });
+    return true;
+  }
+
   if (request.type === 'LEAVE_ROOM') {
     if (tabId) {
       clearSession(tabId).catch(() => {});
     }
     sendResponse?.({ success: true });
+    return true;
+  }
+
+  if (request.type === 'REQUEST_SHUFFLE') {
+    const session = tabId ? getSession(tabId) : null;
+    if (session?.roomCode && session?.role) {
+      socket.emit('requestShuffle', { roomCode: session.roomCode, role: session.role, customQuestion: request.customQuestion });
+    }
+    return true;
+  }
+  
+  if (request.type === 'ACCEPT_SHUFFLE') {
+    const session = tabId ? getSession(tabId) : null;
+    if (session?.roomCode && session?.role) {
+      socket.emit('acceptShuffle', { roomCode: session.roomCode, role: session.role });
+    }
+    return true;
+  }
+
+  if (request.type === 'DECLINE_SHUFFLE') {
+    const session = tabId ? getSession(tabId) : null;
+    if (session?.roomCode && session?.role) {
+      socket.emit('declineShuffle', { roomCode: session.roomCode, role: session.role });
+    }
     return true;
   }
 

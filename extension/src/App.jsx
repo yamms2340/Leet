@@ -1,4 +1,5 @@
-import { useState, useEffect } from 'react';
+export { default } from './AppShell.jsx';
+/*
 
 const POPULAR_TAGS = [
   'array',
@@ -53,6 +54,7 @@ function App() {
   const [source, setSource] = useState('LeetCode');
   const [customQuestion, setCustomQuestion] = useState('');
   const [topicTag, setTopicTag] = useState('');
+  const [shuffle, setShuffle] = useState(true);
 
   useEffect(() => {
     const loadActiveTabState = async () => {
@@ -129,7 +131,7 @@ function App() {
         chrome.runtime.sendMessage({ 
             type: 'CREATE_ROOM', 
             tabId,
-            settings: { difficulty, numQuestions, timeLimit, source, customQuestion, topicTag } 
+            settings: { difficulty, numQuestions, timeLimit, source, customQuestion, topicTag, shuffle } 
         });
     }
   };
@@ -197,6 +199,11 @@ function App() {
                     <option value="LeetCode">LeetCode</option>
                     <option value="Internal">Internal</option>
                   </select>
+                </div>
+
+                <div className="flex justify-between items-center text-sm mt-1">
+                  <span className="text-slate-400">Shuffle</span>
+                  <input type="checkbox" checked={shuffle} onChange={e=>setShuffle(e.target.checked)} className="w-4 h-4 accent-yellow-500 bg-slate-900 border-slate-600 rounded outline-none cursor-pointer" />
                 </div>
 
                 {source === 'LeetCode' && !customQuestion.trim() && (
@@ -339,3 +346,4 @@ function App() {
 }
 
 export default App;
+*/

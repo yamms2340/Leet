@@ -79,7 +79,7 @@ function shuffle(list) {
   return copy;
 }
 
-async function fetchLeetCodeProblems({ difficulty, count, topicTag }) {
+async function fetchLeetCodeProblems({ difficulty, count, topicTag, shuffleFlag = true }) {
   const normalizedDifficulty = difficulty ? difficulty.toUpperCase() : null;
 
   const query = `
@@ -165,7 +165,8 @@ async function fetchLeetCodeProblems({ difficulty, count, topicTag }) {
     throw new Error(`No public LeetCode problems found for ${difficultyText}${tagText}`);
   }
 
-  return shuffle(publicQuestions).slice(0, count).map((question, index) => ({
+  const finalQuestions = shuffleFlag ? shuffle(publicQuestions) : publicQuestions;
+  return finalQuestions.slice(0, count).map((question, index) => ({
     ...question,
     id: `Q${index + 1}`
   }));
@@ -185,6 +186,7 @@ io.on('connection', (socket) => {
       const diff = settings?.difficulty || 'Medium';
       const source = settings?.source || 'LeetCode';
       const topicTag = normalizeTopicTag(settings?.topicTag);
+      const shuffleFlag = settings?.shuffle !== false;
 
       let questions;
       if (customQuestion) {
@@ -193,10 +195,11 @@ io.on('connection', (socket) => {
         questions = await fetchLeetCodeProblems({
           difficulty: diff,
           count: numQ,
-          topicTag
+          topicTag,
+          shuffleFlag
         });
       } else {
-        questions = getRandomProblems(diff, numQ);
+        questions = getRandomProblems(diff, numQ, shuffleFlag);
       }
       
       rooms[roomCode] = {
@@ -213,6 +216,7 @@ io.on('connection', (socket) => {
         },
         questions: questions,
         targetQuestion: customQuestion,
+        chatMessages: [],
         participants: [{ id: socket.id, role: 'host', status: 'Waiting in lobby...', finalTime: null }],
         matchStartTime: null, // Clock hasn't started yet!
         status: 'waiting',
@@ -241,7 +245,8 @@ io.on('connection', (socket) => {
                 roomCode: roomCode,
                 questions: rooms[roomCode].questions,
                 targetQuestion: rooms[roomCode].targetQuestion,
-                matchStartTime: rooms[roomCode].matchStartTime
+                matchStartTime: rooms[roomCode].matchStartTime,
+                isRejoin: true
             });
         }
         
@@ -304,7 +309,108 @@ io.on('connection', (socket) => {
      });
   });
 
-  // 4. Someone wins or finishes
+  socket.on('sendChatMessage', ({ roomCode, role, text }) => {
+    const room = rooms[roomCode];
+    if (!room) {
+      return socket.emit('error', 'Room not found');
+    }
+
+    const trimmedText = typeof text === 'string' ? text.trim() : '';
+    if (!trimmedText) {
+      return;
+    }
+
+    const senderRole = role === 'guest' ? 'guest' : 'host';
+    const chatMessage = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      senderRole,
+      text: trimmedText.slice(0, 500),
+      timestamp: Date.now()
+    };
+
+    room.chatMessages = [...(room.chatMessages || []), chatMessage].slice(-100);
+
+    console.log(`[ROOM] ${roomCode}: ${senderRole} sent chat message`);
+    io.to(roomCode).emit('roomStateUpdate', room);
+  });
+
+
+  // 4. Shuffle Logic Handshake
+  socket.on('requestShuffle', ({ roomCode, role, customQuestion }) => {
+    const room = rooms[roomCode];
+    if (!room) return;
+    
+    room.shuffleStatus = { 
+      requestedBy: role, 
+      customQuestion: customQuestion ? normalizeCustomQuestion(customQuestion) : null 
+    };
+    
+    console.log('[ROOM] ' + roomCode + ': ' + role + ' requested a shuffle/custom qn');
+    io.to(roomCode).emit('roomStateUpdate', room);
+  });
+
+  socket.on('acceptShuffle', async ({ roomCode, role }) => {
+    const room = rooms[roomCode];
+    if (!room || !room.shuffleStatus) return;
+
+    const customQ = room.shuffleStatus.customQuestion;
+    const isCustom = !!customQ;
+    const settings = room.settings || {};
+    room.shuffleStatus = null; // Clear it
+
+    try {
+      let newQuestions;
+      if (customQ) {
+        newQuestions = [customQ];
+      } else if (settings.source === 'LeetCode') {
+        newQuestions = await fetchLeetCodeProblems({
+          difficulty: settings.difficulty || 'Medium',
+          count: settings.numQuestions || 1,
+          topicTag: settings.topicTag || '',
+          shuffleFlag: true
+        });
+      } else {
+        newQuestions = getRandomProblems(settings.difficulty || 'Medium', settings.numQuestions || 1, true);
+      }
+
+      room.questions = newQuestions;
+      room.targetQuestion = customQ || null;
+      room.matchStartTime = Date.now();
+      room.status = 'racing';
+      
+      room.participants.forEach(p => {
+        p.status = 'Solving...';
+        p.finalTime = null;
+      });
+
+      console.log(`[ROOM] ${roomCode}: Shuffle accepted by ${role}, RACE RESTART!`);
+      
+      io.to(roomCode).emit('raceStarted', {
+        roomCode,
+        questions: room.questions,
+        targetQuestion: room.targetQuestion,
+        matchStartTime: room.matchStartTime,
+        isRejoin: false
+      });
+      
+      io.to(roomCode).emit('roomStateUpdate', room);
+    } catch (e) {
+      console.error(e);
+      socket.emit('error', e.message || 'Failed to shuffle question');
+      io.to(roomCode).emit('roomStateUpdate', room);
+    }
+  });
+
+  socket.on('declineShuffle', ({ roomCode, role }) => {
+    const room = rooms[roomCode];
+    if (!room) return;
+    
+    room.shuffleStatus = null;
+    console.log(`[ROOM] ${roomCode}: Shuffle declined by ${role}`);
+    io.to(roomCode).emit('roomStateUpdate', room);
+  });
+
+  // 5. Someone wins or finishes
   socket.on('matchFinished', ({ roomCode, role, finalTime }) => {
     const room = rooms[roomCode];
     if (!room) return;

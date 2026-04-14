@@ -1,5 +1,6 @@
 import { build } from 'vite';
 import react from '@vitejs/plugin-react';
+import fs from 'fs';
 
 async function run() {
   console.log('--- Building Popup ---');
@@ -70,5 +71,7 @@ async function run() {
       }
     }
   });
+  console.log('--- Copying Manifest ---');
+  fs.copyFileSync('manifest.json', 'dist/manifest.json');
 }
 run();
